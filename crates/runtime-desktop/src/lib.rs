@@ -983,7 +983,12 @@ impl Platform for Desktop {
                .unwrap_or_else(|| mana_theme::sunbird_palette().danger),
          ))
       } else {
-         button.active.then_some(ACCENT)
+         button.active.then(|| {
+            match &button.icon {
+               Some(IconSpec::Svg(svg)) => icons::fill(svg).unwrap_or(ACCENT),
+               _ => ACCENT,
+            }
+         })
       };
       let background = danger.then_some(DIMMED);
       match slot {
@@ -1065,6 +1070,30 @@ impl Platform for Desktop {
 
    fn remove_shortcut(&self, id: u64) {
       shortcuts::release_wasm(id);
+   }
+
+   fn hold_sends(&self) -> Result<(), UiRefusal> {
+      if discord::holds_requests() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn alternate_press(&self) -> Result<(), UiRefusal> {
+      if buttons::hooked() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn draws_notes(&self) -> Result<(), UiRefusal> {
+      if accessories::draws_notes() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
    }
 
    fn user_panels(&self) -> Result<(), UiRefusal> {
@@ -1946,6 +1975,7 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent
       | Decoration::MessageHeader
       | Decoration::MessageContentMarkup
+      | Decoration::MessageContentNote
       | Decoration::MessageText => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},

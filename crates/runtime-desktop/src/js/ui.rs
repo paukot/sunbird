@@ -237,6 +237,7 @@ fn parse_rendered(
          side: Side::Start,
          header: false,
          markup: None,
+         note: None,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -277,6 +278,7 @@ fn parse_rendered(
          side: Side::Start,
          header: false,
          markup,
+         note: None,
       });
    }
    None

@@ -271,6 +271,9 @@ names! {
       /// like a message, and phones as plain text with names. Hosts from before it refuse it as
       /// `not-found-in-this-build`.
       MessageContentMarkup = "message-content-markup",
+      /// Each piece a paragraph of muted italic Discord markup with its icons before it, then
+      /// the link `decorator.set_link` gave. Desktop only.
+      MessageContentNote = "message-content-note",
       /// After a message's timestamp, on phones. Desktop draws it under the content.
       MessageHeader = "message-header",
       /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the

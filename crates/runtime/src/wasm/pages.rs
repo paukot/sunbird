@@ -85,6 +85,8 @@ pub struct NodeData {
    pub(crate) parent:    Weak<Mutex<Self>>,
    /// The platform id while the node is mounted as a button slot's root.
    pub(crate) mounted:   Option<u64>,
+   /// The tag a right or Shift click on the node's button presses.
+   pub(crate) alternate: Option<u32>,
    /// The page id while the node is an open page's root or footer.
    pub(crate) page:      Option<u64>,
    /// What the user typed into an input or picked in a select, which
@@ -104,6 +106,7 @@ impl NodeData {
          children: Vec::new(),
          parent: Weak::new(),
          mounted: None,
+         alternate: None,
          page: None,
          typed: None,
          highlight: false,

@@ -73,6 +73,7 @@ world plugin {
    include with-gateway-send;
    export settings-handler;
    export ui-handler;
+   export note-handler;
    export menu-handler;
    export click-handler;
    export commands-handler;
@@ -85,6 +86,7 @@ world plugin {
    export discord-handler;
    export discord-write-handler;
    export messages-handler;
+   export messages-async-handler;
    export gif-handler;
    export voice-join-handler;
    export account-handler;

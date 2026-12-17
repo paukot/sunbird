@@ -486,7 +486,10 @@ impl Platform for Recorder {
 
    fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
       self.asked(format!("mark_read {guilds:?}"), |host| {
-         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+         host
+            .desktop()
+            .then_some(())
+            .ok_or(DiscordError::NotOnThisPlatform)
       })?;
 
       self.with(|state| state.discord.ack(guilds));
@@ -495,7 +498,10 @@ impl Platform for Recorder {
 
    fn set_game_activity(&self, shown: bool) -> Result<(), DiscordError> {
       self.asked(format!("set_game_activity {shown}"), |host| {
-         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+         host
+            .desktop()
+            .then_some(())
+            .ok_or(DiscordError::NotOnThisPlatform)
       })?;
 
       self.with(|state| state.discord.set_shows_game(shown));
@@ -504,7 +510,10 @@ impl Platform for Recorder {
 
    fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {
       self.asked(format!("set_account_switch {key} {on}"), |host| {
-         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+         host
+            .desktop()
+            .then_some(())
+            .ok_or(DiscordError::NotOnThisPlatform)
       })?;
 
       self.with(|state| state.discord.set_switch(key, on))
@@ -512,7 +521,10 @@ impl Platform for Recorder {
 
    fn voice(&self, action: VoiceAction) -> Result<(), DiscordError> {
       self.asked(format!("voice {action:?}"), |host| {
-         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+         host
+            .desktop()
+            .then_some(())
+            .ok_or(DiscordError::NotOnThisPlatform)
       })
    }
 
@@ -625,6 +637,7 @@ impl Platform for Recorder {
 
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
+      self.with(|state| state.buttons.retain(|(_, _, known)| *known != id));
       self.free(&format!("button {id}"));
    }
 
@@ -750,6 +763,18 @@ impl Platform for Recorder {
 
       self.keep(format!("shortcut {id}"));
       Ok(())
+   }
+
+   fn hold_sends(&self) -> Result<(), UiRefusal> {
+      self.asked("hold_sends".to_owned(), Host::desktop_ui)
+   }
+
+   fn alternate_press(&self) -> Result<(), UiRefusal> {
+      self.asked("alternate_press".to_owned(), Host::desktop_ui)
+   }
+
+   fn draws_notes(&self) -> Result<(), UiRefusal> {
+      self.asked("draws_notes".to_owned(), Host::desktop_ui)
    }
 
    fn user_panels(&self) -> Result<(), UiRefusal> {

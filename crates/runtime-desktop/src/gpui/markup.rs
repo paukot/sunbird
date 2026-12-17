@@ -11,16 +11,23 @@ use std::{
    ffi::c_void,
    mem::MaybeUninit,
    ptr,
+   sync::{
+      Mutex,
+      PoisonError,
+   },
 };
 
-use phoenix_runtime::markup::{
-   Block,
-   Emoji,
-   Item,
-   Line,
-   LineKind,
-   Span,
-   Style as Marks,
+use phoenix_runtime::{
+   NoteLink,
+   markup::{
+      Block,
+      Emoji,
+      Item,
+      Line,
+      LineKind,
+      Span,
+      Style as Marks,
+   },
 };
 
 use super::{
@@ -34,14 +41,19 @@ use super::{
    argb_to_hsla,
    gpui_px,
 };
-use crate::markup::{
-   Palette,
-   Prepared,
+use crate::{
+   accessories::Note,
+   markup::{
+      Palette,
+      Prepared,
+   },
 };
 
 const MONO_FONT: &str = "gg sans mono";
 const FLEX_WRAP: u8 = 1;
 const ALIGN_CENTER: u8 = 4;
+/// `AlignItems::FlexStart`.
+const ALIGN_START: u8 = 2;
 const WHITE_SPACE_NOWRAP: u8 = 1;
 /// `FontStyle::Italic`.
 const ITALIC: u8 = 1;
@@ -129,6 +141,11 @@ struct Painter<'a> {
    palette: Palette,
    message: u64,
    base:    [f32; 4],
+   /// Marks every line starts with.
+   marks:   Marks,
+   /// How much of message size the text is drawn at.
+   scale:   f32,
+   line:    f32,
 }
 
 /// `prepared` as a column of lines, its text in `color` (or Discord's muted
@@ -145,39 +162,126 @@ pub(super) fn draw(
       palette,
       message,
       base: color.map_or(palette.muted, argb_to_hsla),
+      marks: Marks::NONE,
+      scale: UNDER,
+      line: LINE_PX,
+   };
+   painter.column(prepared)
+}
+
+/// Line height of a note's text, Discord's `1.2rem`.
+const NOTE_LINE_PX: f32 = 19.2;
+const NOTE_ICON_PX: f32 = 16.0;
+
+/// Muted italic paragraphs of markup at message size, their icons before them,
+/// then the plain text and link that close the note.
+pub(super) fn draw_note(b: &Builder, note: &Note, message: u64) -> RawDiv {
+   let palette = crate::markup::palette();
+   let painter = Painter {
+      b,
+      palette,
+      message,
+      base: palette.muted,
+      marks: Marks::ITALIC,
+      scale: 1.0,
+      line: NOTE_LINE_PX,
    };
    let mut column = b.v_stack(2.0);
-   let mut quote: Option<RawDiv> = None;
-   let jumbo = prepared.markup.jumbo;
-   for (at, block) in prepared.markup.blocks.iter().enumerate() {
-      let (drawn, quoted) = match block {
-         Block::Line(line) => (painter.line(prepared, line, at, jumbo), line.quote),
-         Block::Code { text, quote } => (painter.code_block(text), *quote),
-      };
-      let Some(drawn) = drawn else {
-         continue;
-      };
-      if quoted {
-         let bar = quote.take().unwrap_or_else(|| painter.quote_bar());
-         quote = Some(b.push_div(bar, drawn));
-         continue;
+   b.style_div(&mut column, |s| s.length(s.at.padding[0], gpui_px(6.0)));
+   for (icons, prepared) in &note.body {
+      let mut row = b.h_row_gap(gpui_px(4.0), false);
+      b.style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_START));
+      for icon in icons {
+         let color = icon.color.map_or(palette.muted, argb_to_hsla);
+         if let Some(mut drawn) = super::svg_any(icon.path(), (b.size)(NOTE_ICON_PX), color) {
+            let mut holder = b.raw_div();
+            b.style_div(&mut holder, |s| s.float(s.at.flex_shrink, 0.0));
+            if b.push_any(&mut holder, &mut drawn) {
+               row = b.push_div(row, holder);
+            }
+         }
       }
-      if let Some(bar) = quote.take() {
-         column = b.push_div(column, bar);
-      }
-      column = b.push_div(column, drawn);
+      let mut text = painter.column(prepared);
+      b.style_div(&mut text, |s| {
+         s.float(s.at.flex_shrink, 1.0);
+         s.length(s.at.min_size[0], gpui_px(0.0));
+      });
+      row = b.push_div(row, text);
+      column = b.push_div(column, row);
    }
-   if let Some(bar) = quote {
-      column = b.push_div(column, bar);
+   if let Some((before, link)) = &note.tail {
+      column = b.push_div(column, painter.tail(before, link));
    }
    column
 }
 
 impl Painter<'_> {
+   /// `before`, the link and the text after it, on one wrapping row.
+   fn tail(&self, before: &str, link: &NoteLink) -> RawDiv {
+      static PRESS: RcFnVtbl = RcFnVtbl::zst(link_press as *const c_void);
+      let b = self.b;
+      let mut row = b.raw_div();
+      b.style_div(&mut row, |s| {
+         s.set(s.at.display, 1);
+         s.set(s.at.flex_wrap, FLEX_WRAP);
+      });
+      let mut look = Look::base(self.base);
+      look.line = self.line;
+      look.marks = self.marks;
+      if let Some(text) = self.text(before, &look, false) {
+         row = b.push_div(row, text);
+      }
+      let linked = Look {
+         color: self.palette.link,
+         ..look
+      };
+      if let Some(mut text) = self.text(&link.label, &linked, false) {
+         b.style_div(&mut text, |s| {
+            s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+         });
+         let data = ptr::with_exposed_provenance_mut::<u8>(link_key(link.decorator, self.message));
+         crate::modal::listen_mouse_down(&mut text, data, &PRESS);
+         row = b.push_div(row, text);
+      }
+      if let Some(text) = self.text(&link.after, &look, false) {
+         row = b.push_div(row, text);
+      }
+      row
+   }
+
+   fn column(&self, prepared: &Prepared) -> RawDiv {
+      let b = self.b;
+      let mut column = b.v_stack(2.0);
+      let mut quote: Option<RawDiv> = None;
+      let jumbo = prepared.markup.jumbo;
+      for (at, block) in prepared.markup.blocks.iter().enumerate() {
+         let (drawn, quoted) = match block {
+            Block::Line(line) => (self.line(prepared, line, at, jumbo), line.quote),
+            Block::Code { text, quote } => (self.code_block(text), *quote),
+         };
+         let Some(drawn) = drawn else {
+            continue;
+         };
+         if quoted {
+            let bar = quote.take().unwrap_or_else(|| self.quote_bar());
+            quote = Some(b.push_div(bar, drawn));
+            continue;
+         }
+         if let Some(bar) = quote.take() {
+            column = b.push_div(column, bar);
+         }
+         column = b.push_div(column, drawn);
+      }
+      if let Some(bar) = quote {
+         column = b.push_div(column, bar);
+      }
+      column
+   }
+
    /// `px` of message-sized markup encoded at the size it is drawn under a
    /// message.
    fn size(&self, px: f32) -> u64 {
-      (self.b.size)(px * UNDER)
+      (self.b.size)(px * self.scale)
    }
 
    fn quote_bar(&self) -> RawDiv {
@@ -218,6 +322,8 @@ impl Painter<'_> {
    fn line(&self, prepared: &Prepared, line: &Line, at: usize, jumbo: bool) -> Option<RawDiv> {
       let b = self.b;
       let mut look = Look::base(self.base);
+      look.line = self.line;
+      look.marks = self.marks;
       match line.kind {
          LineKind::Heading(level) => {
             look.px = match level {
@@ -451,6 +557,52 @@ impl Painter<'_> {
       };
       b.push_any(&mut div, &mut any).then_some(div)
    }
+}
+
+/// The decorator and message of each drawn link, which a press names by its
+/// place here plus one.
+static LINKS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Links kept before all are forgotten, so the list stays bounded. Rows are
+/// drawn again every frame, which puts theirs back.
+const LINK_LIMIT: usize = 4096;
+
+fn link_key(decorator: u64, message: u64) -> usize {
+   let mut links = LINKS.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(at) = links.iter().position(|&link| link == (decorator, message)) {
+      return at + 1;
+   }
+   if links.len() >= LINK_LIMIT {
+      links.clear();
+   }
+   links.push((decorator, message));
+   links.len()
+}
+
+/// Rust ABI like the `Fn::call` slot it fills, see `gpui::element_press`.
+unsafe fn link_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE
+         || !crate::modal::hovered(hitbox, window)
+         || !crate::double_click::primary_press(event.cast_const().cast())
+      {
+         return;
+      }
+      let link = LINKS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(data.addr().wrapping_sub(1))
+         .copied();
+      if let Some((decorator, message)) = link {
+         phoenix_runtime::wasm_link_pressed(decorator, message);
+      }
+   });
 }
 
 /// `text` cut after each run of whitespace, so a wrapping row breaks between

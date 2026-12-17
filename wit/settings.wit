@@ -74,6 +74,9 @@ interface settings {
    /// Calling it again replaces the page.
    define: func(specs: list<spec>);
    get: func(key: string) -> value;
+   /// Saves `value` for `key` as if the user picked it on the settings page, without
+   /// `on-change`. Ignored for a key `define` didn't list or a value of another kind.
+   set: func(key: string, value: value);
    /// Listens for each shortcut while Discord is focused, with the keys the user picked or its
    /// default, and lists it on the plugin's settings page to change. Calling it again replaces
    /// them. Desktop only: phones neither list nor press them.

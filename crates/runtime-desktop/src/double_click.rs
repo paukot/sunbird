@@ -48,6 +48,13 @@ const RIGHT: u8 = 3;
 const MIDDLE: u8 = 4;
 const PRESS_WINDOW: Duration = Duration::from_secs(2);
 
+/// Whether a mouse-down event came from the right button.
+pub const fn right_press(event: *const c_void) -> bool {
+   // SAFETY: GPUI passes the live `MouseDownEvent`, which outlives the
+   // dispatch this reads one byte of.
+   !event.is_null() && unsafe { event.cast::<u8>().add(BUTTON).read() } == RIGHT
+}
+
 /// Whether a mouse-down event came from the button that works a control,
 /// for a press that would change a value. Only the right and middle bytes
 /// are refused, so an event whose layout moved on a later build keeps

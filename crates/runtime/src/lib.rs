@@ -99,6 +99,7 @@ pub use platform::{
    MenuEntry,
    MenuTarget,
    MountSlot,
+   NoteLink,
    Notice,
    PageEvent,
    PageKind,
@@ -759,6 +760,16 @@ pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }
 
+/// A right or Shift click on the wasm button the platform holds as `id`.
+pub fn wasm_button_pressed_alternate(id: u64) {
+   wasm::imports::pressed_alternate(id);
+}
+
+/// A click on the link [`Rendered::link`] drew under message `message`.
+pub fn wasm_link_pressed(decorator: u64, message: u64) {
+   wasm::decorations::link_pressed(decorator, message);
+}
+
 /// The mount slots wasm plugin `plugin` has a button in.
 #[must_use]
 pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {
@@ -992,7 +1003,7 @@ pub fn press(plugin: &str, key: &str) {
    }
 }
 
-fn save_choices() {
+pub(crate) fn save_choices() {
    if let Some(engine) = engine() {
       engine.save_choices();
    }

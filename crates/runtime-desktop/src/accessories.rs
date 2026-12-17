@@ -30,6 +30,7 @@ use phoenix_runtime::js::Engine;
 use phoenix_runtime::{
    Decoration,
    Glyph,
+   NoteLink,
    Piece,
    Rendered,
 };
@@ -119,6 +120,40 @@ pub struct RenderedAccessory {
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
+   /// What a `message-content-note` decorator drew, drawn in place of `text`.
+   pub note:       Option<Arc<Note>>,
+}
+
+/// Muted italic paragraphs of markup with their icons, then a link.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Note {
+   pub body: Vec<(Vec<gpui::Icon>, Arc<crate::markup::Prepared>)>,
+   /// The plain text the link follows on its line, and the link.
+   pub tail: Option<(String, NoteLink)>,
+}
+
+impl Note {
+   fn new(rendered: &Rendered, message_id: u64) -> Arc<Self> {
+      let mut pieces = rendered.pieces.as_slice();
+      let tail = rendered.link.as_ref().and_then(|link| {
+         let (last, rest) = pieces.split_last()?;
+         pieces = rest;
+         Some((last.text.clone(), link.clone()))
+      });
+      let body = pieces
+         .iter()
+         .filter_map(|piece| {
+            let icons = piece.icons.iter().take(8).filter_map(icon_of).collect();
+            Some((icons, crate::markup::prepare(&piece.text, message_id)?))
+         })
+         .collect();
+      Arc::new(Self { body, tail })
+   }
+}
+
+/// Whether this build's message rows take notes.
+pub fn draws_notes() -> bool {
+   WRAPS_ROWS.load(Ordering::Acquire)
 }
 
 /// Where a channel decoration draws in its row.
@@ -147,6 +182,7 @@ impl RenderedAccessory {
          side,
          header: false,
          markup: None,
+         note: None,
       }
    }
 
@@ -168,6 +204,8 @@ impl RenderedAccessory {
                markup: (decoration == Decoration::MessageContentMarkup)
                   .then(|| crate::markup::prepare(&rendered.text(), message_id))
                   .flatten(),
+               note: (decoration == Decoration::MessageContentNote)
+                  .then(|| Note::new(rendered, message_id)),
                ..Self::from_wasm(rendered, Side::Start)
             }
          },
@@ -266,10 +304,11 @@ pub fn active() -> bool {
 }
 
 /// The places wasm decorators draw on a message.
-const MESSAGE_PLACES: [Decoration; 4] = [
+const MESSAGE_PLACES: [Decoration; 5] = [
    Decoration::MessageContent,
    Decoration::MessageHeader,
    Decoration::MessageContentMarkup,
+   Decoration::MessageContentNote,
    Decoration::MessageText,
 ];
 
@@ -928,6 +967,7 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
             text:   item.text,
             color:  item.color,
             markup: item.markup,
+            note:   item.note,
          }
       })
       .collect::<Vec<_>>();

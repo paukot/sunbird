@@ -288,6 +288,8 @@ pub enum Decoration {
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,
+   /// Muted italic paragraphs under a message's content, with a link.
+   MessageContentNote,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -315,6 +317,18 @@ pub struct Rendered {
    pub priority: i32,
    pub pieces:   Vec<Piece>,
    pub tint:     Option<u32>,
+   /// At [`Decoration::MessageContentNote`], the link after the last piece.
+   pub link:     Option<NoteLink>,
+}
+
+/// A link a decorator draws under a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteLink {
+   /// What [`crate::wasm_link_pressed`] takes.
+   pub decorator: u64,
+   pub label:     String,
+   /// Plain text after the link.
+   pub after:     String,
 }
 
 impl Rendered {
@@ -1133,6 +1147,21 @@ pub trait Platform: Sync {
    /// [`Self::unmount`] takes `id` down. The latest picture for a folder
    /// shows.
    fn set_folder_icon(&self, _id: u64, _folder: u64, _url: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Whether this platform can hold a message back while a send hook fetches.
+   fn hold_sends(&self) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Whether chat bar buttons tell a right or Shift click apart.
+   fn alternate_press(&self) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Whether this platform draws [`Decoration::MessageContentNote`].
+   fn draws_notes(&self) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

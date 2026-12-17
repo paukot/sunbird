@@ -17,6 +17,7 @@ use wasmtime::component::Resource;
 use crate::{
    Decoration,
    Glyph,
+   NoteLink,
    Piece,
    Rendered,
    WasmDecorator,
@@ -32,12 +33,14 @@ struct Registration {
    decorator: WasmDecorator,
    session:   Weak<Session>,
    tag:       u32,
+   /// The link's label and the text after it.
+   link:      Option<(String, String)>,
 }
 
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static COUNTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -51,6 +54,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ProfileSection => 7,
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
+      Decoration::MessageContentNote => 10,
    }
 }
 
@@ -61,6 +65,7 @@ pub fn named(name: &str) -> Option<Decoration> {
    Some(match name {
       "message-content" => Decoration::MessageContent,
       "message-content-markup" => Decoration::MessageContentMarkup,
+      "message-content-note" => Decoration::MessageContentNote,
       "message-header" => Decoration::MessageHeader,
       "message-text" => Decoration::MessageText,
       "member-name" => Decoration::MemberName,
@@ -94,6 +99,12 @@ impl Guest {
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
       static NEXT: AtomicU64 = AtomicU64::new(1);
+      if decoration == Decoration::MessageContentNote {
+         crate::platform()
+            .ok_or(ui::UiError::NotOnThisPlatform)?
+            .draws_notes()
+            .map_err(crate::wasm::imports::refusal)?;
+      }
       let id = NEXT.fetch_add(1, Ordering::Relaxed);
       let decorator = WasmDecorator {
          id,
@@ -111,6 +122,7 @@ impl Guest {
          decorator: decorator.clone(),
          session: self.session.clone(),
          tag,
+         link: None,
       });
       if let Some(platform) = crate::platform() {
          platform.decorator_added(&decorator);
@@ -125,6 +137,18 @@ impl ui::HostDecorator for Guest {
          && let Some(platform) = crate::platform()
       {
          platform.redecorate(&decorator.0, id);
+      }
+   }
+
+   fn set_link(&mut self, decorator: Resource<Decorator>, label: String, after: String) {
+      let Ok(decorator) = self.table.get(&decorator) else {
+         return;
+      };
+      if let Some(registration) = lock(&REGISTRATIONS)
+         .iter_mut()
+         .find(|registration| registration.decorator.id == decorator.0.id)
+      {
+         registration.link = Some((label, after));
       }
    }
 
@@ -197,7 +221,7 @@ fn render_one_with(
    id: u64,
    blocking: bool,
 ) -> Result<Option<Rendered>, Unavailable> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+   let (session, tag, priority, link) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -205,6 +229,7 @@ fn render_one_with(
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.link.clone(),
          )
       })
       .ok_or(Unavailable)?;
@@ -238,7 +263,34 @@ fn render_one_with(
       priority,
       pieces,
       tint: rendered.tint,
+      link: link.map(|(label, after)| {
+         NoteLink {
+            decorator,
+            label,
+            after,
+         }
+      }),
    }))
+}
+
+/// Tells the plugin whose `decorator` drew a link under message `id` that it
+/// was clicked.
+pub fn link_pressed(decorator: u64, id: u64) {
+   let Some((session, tag)) = lock(&REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.decorator.id == decorator)
+      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
+   else {
+      return;
+   };
+   session.run(Box::new(move |accessor, exports| {
+      Box::pin(async move {
+         match exports.note.as_ref() {
+            Some(handler) => handler.call_on_link(accessor, tag, id).await,
+            None => Ok(()),
+         }
+      })
+   }));
 }
 
 impl From<ui::Glyph> for Glyph {

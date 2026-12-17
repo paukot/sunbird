@@ -117,6 +117,7 @@ impl Place {
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
          Decoration::MessageContent
          | Decoration::MessageContentMarkup
+         | Decoration::MessageContentNote
          | Decoration::MessageHeader
          | Decoration::MessageText
          | Decoration::ServerTooltip

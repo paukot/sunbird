@@ -175,6 +175,10 @@ pub mod buttons {
       },
       js,
       modal,
+      os::{
+         DesktopOs,
+         Os,
+      },
    };
    use phoenix_runtime::wasm::{
       OWNED,
@@ -993,7 +997,7 @@ pub mod buttons {
    /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
    unsafe fn mouse_press(
       data: *const u8,
-      _event: *mut u8,
+      event: *mut u8,
       phase: u8,
       hitbox: *const c_void,
       window: *const c_void,
@@ -1008,7 +1012,9 @@ pub mod buttons {
             if crate::gif_picker::holds(id) {
                crate::gpui_shortcuts::press_after_input(&[b"g"]);
             }
-            let _ = worker().send(id);
+            let alternate =
+               crate::double_click::right_press(event.cast_const().cast()) || shift_held();
+            let _ = worker().send((id, alternate));
          }
       });
    }
@@ -1139,18 +1145,26 @@ pub mod buttons {
       // SAFETY: GPUI passes a pointer to the `u64` payload of the `Rc` that
       // `build_raw_button` allocated.
       let id = unsafe { *id };
-      let _ = worker().send(id);
+      let _ = worker().send((id, shift_held()));
    }
 
-   fn worker() -> &'static mpsc::Sender<u64> {
-      static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+   /// Read on the UI thread, while the click that asks is dispatched.
+   fn shift_held() -> bool {
+      Os::tap_modifiers().shift
+   }
+
+   /// Takes each press with whether it was a right or Shift click.
+   fn worker() -> &'static mpsc::Sender<(u64, bool)> {
+      static WORKER: OnceLock<mpsc::Sender<(u64, bool)>> = OnceLock::new();
       WORKER.get_or_init(|| {
-         let (tx, rx) = mpsc::channel::<u64>();
+         let (tx, rx) = mpsc::channel::<(u64, bool)>();
          let _ = std::thread::Builder::new()
             .name("sunbird-composer".to_owned())
             .spawn(move || {
-               while let Ok(id) = rx.recv() {
-                  if id & OWNED != 0 {
+               while let Ok((id, alternate)) = rx.recv() {
+                  if id & OWNED != 0 && alternate {
+                     imports::pressed_alternate(id);
+                  } else if id & OWNED != 0 {
                      imports::pressed(id);
                   } else if let Some(engine) = phoenix_runtime::engine() {
                      js::ui::press_composer_button(&engine, id);

@@ -6,7 +6,11 @@
 //! store dropped after a trap or an unload leaves nothing behind.
 
 use std::{
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      VecDeque,
+   },
+   mem,
    path::{
       Path,
       PathBuf,
@@ -547,6 +551,34 @@ impl settings::Host for Guest {
       crate::refresh_settings();
    }
 
+   fn set(&mut self, key: String, value: settings::Value) {
+      let Some(spec) = lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.key == key)
+         .cloned()
+      else {
+         return;
+      };
+      let chosen = match (&spec.kind, value) {
+         (settings::Kind::Switch(_), settings::Value::Switch(on)) => Chosen::Switch(on),
+         (settings::Kind::Number(_), settings::Value::Number(number)) => Chosen::Number(number),
+         (
+            settings::Kind::Text(_)
+            | settings::Kind::Multiline(_)
+            | settings::Kind::Secret(_)
+            | settings::Kind::Select(_),
+            settings::Value::Text(text),
+         ) => Chosen::Text(text),
+         _ => return,
+      };
+      lock(&self.plugin.chosen).insert(key, chosen);
+      self.plugin.redact_secrets();
+      self.sync_holds();
+      crate::refresh_settings();
+      // Saving takes the JS engine, which the caller of a sync hook may hold.
+      std::thread::spawn(crate::save_choices);
+   }
+
    fn get(&mut self, key: String) -> settings::Value {
       let Some(spec) = lock(&self.plugin.specs)
          .iter()
@@ -1052,6 +1084,8 @@ struct Outgoing {
 }
 
 static SENDS: Mutex<Vec<Outgoing>> = Mutex::new(Vec::new());
+/// Hooks a message waits for, see [`rewrite_later`].
+static LATE_SENDS: Mutex<Vec<Outgoing>> = Mutex::new(Vec::new());
 
 pub struct SendHook {
    id: u64,
@@ -1060,6 +1094,7 @@ pub struct SendHook {
 impl Drop for SendHook {
    fn drop(&mut self) {
       lock(&SENDS).retain(|send| send.id != self.id);
+      lock(&LATE_SENDS).retain(|send| send.id != self.id);
    }
 }
 
@@ -1072,6 +1107,23 @@ impl messages::Host for Guest {
          tag,
       });
       Ok(self.table.push(SendHook { id })?)
+   }
+
+   fn hook_send_later(&mut self, tag: u32) -> Result<Resource<SendHook>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .hold_sends()
+         .map_err(refusal)?;
+      let id = next_id();
+      lock(&LATE_SENDS).push(Outgoing {
+         id,
+         session: self.session.clone(),
+         tag,
+      });
+      self
+         .table
+         .push(SendHook { id })
+         .map_err(|_| ui::UiError::Failed)
    }
 
    fn hook_emoji_picks(&mut self, tag: u32) -> wasmtime::Result<Resource<PickHook>> {
@@ -1094,6 +1146,94 @@ impl messages::HostSendHook for Guest {
 #[must_use]
 pub fn intercepts_sends() -> bool {
    !lock(&SENDS).is_empty()
+}
+
+type Sent = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// Calls `done` once with what the waiting send hooks make of a message,
+/// `None` when they keep it. A hook that traps or never runs keeps it too.
+struct Rewrite {
+   hooks:    VecDeque<(Weak<Session>, u32)>,
+   channel:  Option<u64>,
+   original: String,
+   current:  String,
+   done:     Option<Sent>,
+}
+
+impl Rewrite {
+   fn step(mut self) {
+      while let Some((session, tag)) = self.hooks.pop_front() {
+         let Some(session) = session.upgrade() else {
+            continue;
+         };
+         let place = Place {
+            channel: self.channel,
+            guild:   None,
+         };
+         let shared = Arc::clone(&session.shared);
+         session.run(Box::new(move |accessor, exports| {
+            Box::pin(async move {
+               let mut rewrite = self;
+               let answer = match exports.send_later.as_ref() {
+                  Some(handler) => {
+                     handler
+                        .call_on_send_later(accessor, tag, rewrite.current.clone(), place)
+                        .await?
+                  },
+                  None => None,
+               };
+               if let Some(text) = answer {
+                  let (before, after) = (Links::scan(&rewrite.current), Links::scan(&text));
+                  match shared.permissions.added(&before, &after, |_| false) {
+                     Some(host) => {
+                        log::warn!("[{}] dropped a send rewrite adding {host:?}", shared.name);
+                     },
+                     None => rewrite.current = text,
+                  }
+               }
+               rewrite.step();
+               Ok(())
+            })
+         }));
+         return;
+      }
+      self.finish();
+   }
+
+   fn finish(&mut self) {
+      if let Some(done) = self.done.take() {
+         done((self.current != self.original).then(|| mem::take(&mut self.current)));
+      }
+   }
+}
+
+impl Drop for Rewrite {
+   fn drop(&mut self) {
+      self.finish();
+   }
+}
+
+/// Whether any wasm plugin's send hook can make a message wait.
+#[must_use]
+pub fn holds_sends() -> bool {
+   !lock(&LATE_SENDS).is_empty()
+}
+
+/// Runs the waiting send hooks on `text` in turn, then `done` with the text to
+/// send in its place, if any.
+pub fn rewrite_later(text: String, channel: Option<u64>, done: Sent) {
+   let hooks = lock(&LATE_SENDS)
+      .iter()
+      .map(|send| (send.session.clone(), send.tag))
+      .collect();
+   Rewrite {
+      hooks,
+      channel,
+      original: text.clone(),
+      current: text,
+      done: Some(done),
+   }
+   .step();
 }
 
 /// `text` after every wasm send hook, or `None` when one drops the send.
@@ -1929,10 +2069,12 @@ impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
 
 /// Which mounted node a platform id belongs to.
 struct Mount {
-   session: Weak<Session>,
-   tag:     u32,
+   session:   Weak<Session>,
+   tag:       u32,
+   /// The tag a right or Shift click presses.
+   alternate: Option<u32>,
    /// The plugin and slot of a button in a mount slot.
-   placed:  Option<(String, MountSlot)>,
+   placed:    Option<(String, MountSlot)>,
 }
 
 static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
@@ -2288,6 +2430,7 @@ impl Guest {
          mounts.insert(button, Mount {
             session: self.session.clone(),
             tag,
+            alternate: None,
             placed: None,
          });
       }
@@ -2539,6 +2682,25 @@ impl ui::HostNode for Guest {
       }
    }
 
+   fn set_alternate(&mut self, node: Resource<Node>, tag: u32) -> Result<(), ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .alternate_press()
+         .map_err(refusal)?;
+      let tree = self.tree(&node)?;
+      let mounted = {
+         let mut data = lock(&tree);
+         data.alternate = Some(tag);
+         data.mounted
+      };
+      if let Some(id) = mounted
+         && let Some(mount) = lock(&MOUNTS).get_mut(&id)
+      {
+         mount.alternate = Some(tag);
+      }
+      Ok(())
+   }
+
    fn set_input(&mut self, node: Resource<Node>, text: String) {
       let Ok(tree) = self.tree(&node) else {
          return;
@@ -2725,9 +2887,10 @@ impl ui::Host for Guest {
          .map_err(refusal)?;
       node.mounted = Some(id);
       lock(&MOUNTS).insert(id, Mount {
-         session: self.session.clone(),
-         tag:     node.tag,
-         placed:  Some((self.plugin.name.clone(), slot)),
+         session:   self.session.clone(),
+         tag:       node.tag,
+         alternate: node.alternate,
+         placed:    Some((self.plugin.name.clone(), slot)),
       });
       drop(node);
       self
@@ -2776,6 +2939,7 @@ impl ui::Host for Guest {
       lock(&MOUNTS).insert(id, Mount {
          session: self.session.clone(),
          tag,
+         alternate: None,
          placed: None,
       });
       self
@@ -3047,6 +3211,16 @@ pub fn pressed(id: u64) {
    match setting {
       Some((plugin, key)) => crate::press(&plugin, &key),
       None => send_mounted(id, None, UiEvent::Press),
+   }
+}
+
+/// A right or Shift click on the button with platform id `id`, which presses
+/// it when it has no tag of its own for one.
+pub fn pressed_alternate(id: u64) {
+   let tag = lock(&MOUNTS).get(&id).and_then(|mount| mount.alternate);
+   match tag {
+      Some(tag) => send_mounted(id, Some(tag), UiEvent::Press),
+      None => pressed(id),
    }
 }
 

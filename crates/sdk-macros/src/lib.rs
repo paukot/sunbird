@@ -952,6 +952,50 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             }
          },
       },
+      Handler {
+         export:  "messages-async-handler",
+         grant:   Some(("messages", messages)),
+         methods: &["send_later"],
+         items:   quote! {
+            /// Text to send in place of `text`, which waits for the answer.
+            async fn send_later(
+               _tag: Tag,
+               _text: String,
+               _place: #imports::types::Place,
+            ) -> Option<String> {
+               None
+            }
+         },
+         forward: quote! {
+            impl #handlers::messages_async_handler::Guest for SunbirdExports {
+               async fn on_send_later(
+                  tag: u32,
+                  text: String,
+                  place: #imports::types::Place,
+               ) -> Option<String> {
+                  <#ty as Plugin>::send_later(Tag::try_from(tag).ok()?, text, place).await
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "note-handler",
+         grant:   None,
+         methods: &["link_pressed"],
+         items:   quote! {
+            /// The link of a `message-content-note` was pressed.
+            async fn link_pressed(_tag: Tag, _id: u64) {}
+         },
+         forward: quote! {
+            impl #handlers::note_handler::Guest for SunbirdExports {
+               async fn on_link(tag: u32, id: u64) {
+                  if let Ok(tag) = Tag::try_from(tag) {
+                     <#ty as Plugin>::link_pressed(tag, id).await;
+                  }
+               }
+            }
+         },
+      },
    ];
    let known = ["init", "deferred"]
       .into_iter()

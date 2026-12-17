@@ -2206,6 +2206,7 @@ pub struct Line {
    pub text:   String,
    pub color:  Option<u32>,
    pub markup: Option<Arc<crate::markup::Prepared>>,
+   pub note:   Option<Arc<crate::accessories::Note>>,
 }
 
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
@@ -2270,8 +2271,13 @@ pub fn wrap_with_accessories(
          text,
          color,
          markup,
+         note,
       } in lines
       {
+         if let Some(note) = note {
+            acc_box = b.push_div(acc_box, markup::draw_note(&b, note, message));
+            continue;
+         }
          if let Some(markup) = markup {
             acc_box = b.push_div(acc_box, markup::draw(&b, markup, message, *color));
             continue;

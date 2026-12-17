@@ -26,6 +26,8 @@ interface ui {
       label: string,
       icon: option<icon>,
       style: button-style,
+      /// On desktop's chat bar and account row, draws the icon in the accent color, or in an
+      /// `svg`'s first `fill="#rrggbb"` when it has one.
       active: bool,
       disabled: bool,
    }
@@ -217,6 +219,9 @@ interface ui {
    resource node {
       create: static func(tag: u32, component: component) -> result<node, ui-error>;
       update: func(component: component) -> result<_, ui-error>;
+      /// A right or Shift click on the node's mounted button sends `press` to `tag` in place of
+      /// its own. Desktop's chat bar only, which tells the clicks apart.
+      set-alternate: func(tag: u32) -> result<_, ui-error>;
       insert: func(child: borrow<node>, before: option<borrow<node>>);
       remove: func(child: borrow<node>);
       set-input: func(text: string);
@@ -310,6 +315,9 @@ interface ui {
    resource decorator {
       /// Asks again for `id`, or for every item without one.
       invalidate: func(id: option<snowflake>);
+      /// At `message-content-note`, draws `label` as a link after the last piece, then `after`.
+      /// A click sends `note-handler.on-link` with the message's id.
+      set-link: func(label: string, after: string);
    }
 
    /// A row in a menu or a picker.
@@ -445,6 +453,8 @@ interface ui {
    /// At `message-content-markup`, a piece's text is Discord markup (mentions, emojis, timestamps
    /// and markdown) drawn like a message in the message's server and channel, and phones show it
    /// as plain text.
+   /// At `message-content-note`, each piece is its own paragraph of Discord markup, muted and
+   /// italic, with its icons before it. Desktop only.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
@@ -505,6 +515,14 @@ interface ui {
    notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
    copy: func(text: string);
    open-url: func(url: string) -> result<_, ui-error>;
+}
+
+/// Apart from `ui-handler` so plugins built before it still load.
+interface note-handler {
+   use types.{snowflake};
+
+   /// A click on the link of decorator `tag` under message `id`.
+   on-link: async func(tag: u32, id: snowflake);
 }
 
 interface gif-handler {

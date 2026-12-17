@@ -3,6 +3,10 @@ use std::{
    collections::HashMap,
 };
 
+use exports::sunbird::plugin::{
+   messages_async_handler::Verdict as SendVerdict,
+   ui_handler::Event as UiEvent,
+};
 use sunbird::plugin::{
    gateway::{
       Filter,
@@ -10,6 +14,7 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
+   host::running_on,
    http::{
       Method as HttpMethod,
       Request as HttpRequest,
@@ -19,21 +24,56 @@ use sunbird::plugin::{
       Level,
       write,
    },
+   messages::{
+      SendHook,
+      hook_send_later,
+   },
+   settings::{
+      self,
+      Value,
+   },
+   storage,
+   types::{
+      Icon,
+      Place,
+      Platform,
+   },
    ui::{
       Action,
+      Align,
+      Button,
+      ButtonStyle,
       Choice as UiChoice,
+      Component,
       Decorator,
+      Dialog,
+      DialogSize,
       MessageAction,
+      Mounted,
+      Node,
       Piece,
       Rendered,
+      Select,
+      SelectEntry,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      Toggle,
       add_message_action,
       decorate,
+      mount,
+      open_dialog,
+      toast,
    },
 };
 use sunbird_sdk::{
    Decoration,
    Event,
+   Slot,
 };
+
+mod languages;
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum Service {
@@ -56,16 +96,17 @@ struct Options {
       description = "Channel IDs to translate, separated by commas",
       default = ""
    )]
-   channels:   String,
+   channels:       String,
    #[setting(
       key = "target",
       title = "Target language",
-      description = "Language code to translate into, like en or de",
+      description = "Language code to translate into, like en or de, until one is picked in the \
+                     Translate dialog",
       default = "en"
    )]
-   target:     String,
+   target:         String,
    #[setting(key = "service", title = "Service", default = Service::Google)]
-   service:    Service,
+   service:        Service,
    #[setting(
       key = "kagiToken",
       title = "Kagi session token",
@@ -73,7 +114,21 @@ struct Options {
       default = "",
       secret
    )]
-   kagi_token: String,
+   kagi_token:     String,
+   #[setting(
+      key = "showButton",
+      title = "Show the chat bar button",
+      description = "A button beside the message box that opens the Translate dialog. Desktop only",
+      default = true
+   )]
+   show_button:    bool,
+   #[setting(
+      key = "autoTranslate",
+      title = "Auto Translate",
+      description = "Automatically translate your messages before sending. Desktop only",
+      default = false
+   )]
+   auto_translate: bool,
 }
 
 const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
@@ -135,10 +190,319 @@ thread_local! {
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static BUTTON: RefCell<Option<ChatButton>> = const { RefCell::new(None) };
+   static SENDING: RefCell<Option<SendHook>> = const { RefCell::new(None) };
+   static DIALOG: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+}
+
+/// Vencord's translate icon.
+const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 96 960 960"><path fill="#000" d="m475 976 181-480h82l186 480h-87l-41-126H604l-47 126h-82Zm151-196h142l-70-194h-2l-70 194Zm-466 76-55-55 204-204q-38-44-67.5-88.5T190 416h87q17 33 37.5 62.5T361 539q45-47 75-97.5T487 336H40v-80h280v-80h80v80h280v80H567q-22 69-58.5 135.5T419 598l98 99-30 81-127-122-200 200Z"/></svg>"##;
+
+const BUTTON_TAG: u32 = 1;
+const FROM_TAG: u32 = 2;
+const TO_TAG: u32 = 3;
+const DIALOG_TAG: u32 = 4;
+const SENT_FROM_TAG: u32 = 5;
+const SENT_TO_TAG: u32 = 6;
+const AUTO_TAG: u32 = 7;
+const SEND_TAG: u32 = 8;
+const AUTO_HELP: &str = "Automatically translate your messages before sending";
+
+struct ChatButton {
+   node:     Node,
+   _mounted: Mounted,
+}
+
+/// A language the dialog picks. What it picked is kept in storage, and without
+/// one the settings page decides the language incoming messages go to.
+#[derive(Clone, Copy)]
+enum Language {
+   From,
+   To,
+   SentFrom,
+   SentTo,
+}
+
+impl Language {
+   const ALL: [Self; 4] = [Self::From, Self::To, Self::SentFrom, Self::SentTo];
+
+   const fn key(self) -> &'static str {
+      match self {
+         Self::From => "receivedInput",
+         Self::To => "receivedOutput",
+         Self::SentFrom => "sentInput",
+         Self::SentTo => "sentOutput",
+      }
+   }
+
+   /// Whether it names what is translated from, which can be detected.
+   const fn is_input(self) -> bool {
+      matches!(self, Self::From | Self::SentFrom)
+   }
+
+   const fn title(self) -> &'static str {
+      match self {
+         Self::From => "Language incoming messages are translated from",
+         Self::To => "Language incoming messages are translated to",
+         Self::SentFrom => "Language your messages are translated from",
+         Self::SentTo => "Language your messages are translated to",
+      }
+   }
+
+   const fn tag(self) -> u32 {
+      match self {
+         Self::From => FROM_TAG,
+         Self::To => TO_TAG,
+         Self::SentFrom => SENT_FROM_TAG,
+         Self::SentTo => SENT_TO_TAG,
+      }
+   }
+
+   fn get(self, options: &Options) -> String {
+      let picked = storage::get(self.key())
+         .and_then(|json| sunbird::plugin::json::Value::parse(&json))
+         .and_then(|value| value.text());
+      picked.unwrap_or_else(|| {
+         match self {
+            Self::From | Self::SentFrom => "auto".to_owned(),
+            Self::SentTo => "en".to_owned(),
+            Self::To => {
+               let target = options.target.trim();
+               if target.is_empty() { "en" } else { target }.to_owned()
+            },
+         }
+      })
+   }
+
+   /// `code` is one of the service's, which need no JSON escaping.
+   fn set(self, code: &str) {
+      if let Err(err) = storage::set(self.key(), &format!("\"{code}\"")) {
+         write(
+            Level::Warn,
+            &format!("saving {}: {}", self.key(), err.name()),
+         );
+      }
+   }
+
+   /// Back to what the settings page says.
+   fn forget(self) {
+      storage::delete(self.key());
+   }
+}
+
+const fn languages_of(service: Service) -> &'static [(&'static str, &'static str)] {
+   match service {
+      Service::Google => languages::GOOGLE,
+      Service::Kagi | Service::KagiBest => languages::KAGI,
+   }
+}
+
+fn desktop() -> bool {
+   matches!(
+      running_on(),
+      Platform::Windows | Platform::Linux | Platform::Macos
+   )
+}
+
+const fn stack(gap: Space) -> Stack {
+   Stack {
+      gap,
+      align: Align::Stretch,
+      wrap: false,
+   }
+}
+
+/// A node of the dialog, which reports nothing but the dialog closing.
+fn plain(component: &Component) -> Result<Node, String> {
+   Ok(Node::create(DIALOG_TAG, component)?)
+}
+
+fn language_select(language: Language, options: &Options) -> Result<Node, String> {
+   // Each table starts with detecting the language, which nothing can be
+   // translated to.
+   let entries = languages_of(options.service)
+      .iter()
+      .skip(usize::from(!language.is_input()))
+      .map(|&(value, label)| {
+         SelectEntry {
+            value: value.to_owned(),
+            label: label.to_owned(),
+         }
+      })
+      .collect::<Vec<_>>();
+   let selected = language.get(options);
+   let selected = entries
+      .iter()
+      .any(|entry| entry.value == selected)
+      .then_some(selected);
+   let title = plain(&Component::Text(Text {
+      value: language.title().to_owned(),
+      style: TextStyle::Label,
+      color: None,
+   }))?;
+   let section = plain(&Component::Column(stack(Space::Xs)))?;
+   section.insert(&title, None);
+   section.insert(
+      &Node::create_select(language.tag(), &Select { entries, selected })?,
+      None,
+   );
+   Ok(section)
+}
+
+fn open_dialog_for(options: &Options) -> Result<(), String> {
+   let root = plain(&Component::Column(stack(Space::Md)))?;
+   for language in Language::ALL {
+      root.insert(&language_select(language, options)?, None);
+   }
+   root.insert(&plain(&Component::Divider)?, None);
+   root.insert(
+      &Node::create(
+         AUTO_TAG,
+         &Component::Toggle(Toggle {
+            label: "Auto Translate".to_owned(),
+            on:    options.auto_translate,
+         }),
+      )?,
+      None,
+   );
+   root.insert(
+      &plain(&Component::Text(Text {
+         value: AUTO_HELP.to_owned(),
+         style: TextStyle::Muted,
+         color: None,
+      }))?,
+      None,
+   );
+   let dialog = open_dialog(
+      &Dialog {
+         title:    "Translate".to_owned(),
+         subtitle: None,
+         size:     DialogSize::Medium,
+      },
+      &root,
+      None,
+   )?;
+   DIALOG.set(Some(dialog));
+   Ok(())
+}
+
+/// The chat bar button, highlighted while Auto Translate is on.
+fn look(on: bool) -> Component {
+   Component::Button(Button {
+      label:    "Open Translate Modal".to_owned(),
+      icon:     Some(Icon::Svg(ICON.to_owned())),
+      style:    ButtonStyle::Icon,
+      active:   on,
+      disabled: false,
+   })
+}
+
+/// Puts the button beside the message box when the setting asks for it, and
+/// takes it down when it doesn't.
+fn follow_show_button(options: &Options) {
+   if !options.show_button || !desktop() {
+      BUTTON.set(None);
+      return;
+   }
+   if BUTTON.with_borrow(Option::is_some) {
+      return;
+   }
+   let active = SENDING.with_borrow(Option::is_some);
+   let mounted = Node::create(BUTTON_TAG, &look(active))
+      .map_err(|err| err.name())
+      .and_then(|node| {
+         mount(Slot::ComposerActions.name(), &node)
+            .map(|mounted| {
+               ChatButton {
+                  node,
+                  _mounted: mounted,
+               }
+            })
+            .map_err(|err| err.name())
+      });
+   match mounted {
+      Ok(button) => BUTTON.set(Some(button)),
+      Err(err) => write(Level::Info, &format!("no chat bar button: {err}")),
+   }
+}
+
+fn warn_if_failed(opened: Result<(), String>) {
+   if let Err(err) = opened {
+      write(Level::Warn, &format!("opening a dialog: {err}"));
+   }
+}
+
+/// Holds sent messages only while Auto Translate is on and draws the button
+/// accordingly.
+fn follow_auto_translate(on: bool) {
+   let active = SENDING.with_borrow_mut(|sending| {
+      if !on {
+         *sending = None;
+         false
+      } else if !desktop() {
+         false
+      } else if sending.is_some() {
+         true
+      } else {
+         match hook_send_later(SEND_TAG) {
+            Ok(hook) => {
+               *sending = Some(hook);
+               true
+            },
+            Err(err) => {
+               write(Level::Warn, &format!("no auto translate: {}", err.name()));
+               settings::set("autoTranslate", &Value::Switch(false));
+               false
+            },
+         }
+      }
+   });
+   BUTTON.with_borrow(|button| {
+      if let Some(button) = button {
+         let _ = button.node.update(&look(active));
+      }
+   });
+}
+
+fn set_auto_translate(on: bool) {
+   settings::set("autoTranslate", &Value::Switch(on));
+   follow_auto_translate(on);
 }
 
 fn base_language(code: &str) -> String {
-   code.split('-').next().unwrap_or(code).to_ascii_lowercase()
+   code
+      .split(['-', '_'])
+      .next()
+      .unwrap_or(code)
+      .to_ascii_lowercase()
+}
+
+/// Maps a Kagi language code to the code Google accepts when falling back.
+fn google_code(code: &str) -> &str {
+   match code {
+      "zh_cn" => "zh-CN",
+      "zh_tw" => "zh-TW",
+      "en_us" | "en_gb" => "en",
+      "pt_br" | "pt_pt" => "pt",
+      "he" => "iw",
+      "jv" => "jw",
+      "fil" => "tl",
+      "div" => "dv",
+      "kok" => "gom",
+      "nb" | "nn" => "no",
+      other => other,
+   }
+}
+
+fn known_language_name(code: &str) -> Option<&'static str> {
+   if code.is_empty() || code == "auto" {
+      return None;
+   }
+   languages::GOOGLE
+      .iter()
+      .chain(languages::KAGI.iter())
+      .find(|&&(entry, _)| entry.eq_ignore_ascii_case(code))
+      .map(|&(_, name)| name)
 }
 
 async fn language_names() -> HashMap<String, String> {
@@ -169,16 +533,27 @@ async fn language_names() -> HashMap<String, String> {
 }
 
 async fn language_name(code: &str) -> String {
+   if let Some(name) = known_language_name(code) {
+      return name.to_owned();
+   }
+   if code.is_empty() {
+      return String::new();
+   }
    let map = language_names().await;
    map.get(code).cloned().unwrap_or_else(|| code.to_owned())
 }
 
-async fn google(text: &str, target: &str) -> Result<Translation, String> {
+async fn google(
+   text: &str,
+   source: &str,
+   target: &str,
+   need_label: bool,
+) -> Result<Translation, String> {
    let query = [
       ("params.client", "gtx"),
       ("dataTypes", "TRANSLATION"),
       ("key", GOOGLE_KEY),
-      ("query.sourceLanguage", "auto"),
+      ("query.sourceLanguage", source),
       ("query.targetLanguage", target),
       ("query.text", text),
    ]
@@ -200,7 +575,11 @@ async fn google(text: &str, target: &str) -> Result<Translation, String> {
    let Some(parsed) = GoogleResponse::parse(&body) else {
       return Err("Google answered something that is not JSON".to_owned());
    };
-   let label = language_name(&parsed.source_language).await;
+   let label = if need_label {
+      language_name(&parsed.source_language).await
+   } else {
+      String::new()
+   };
    Ok(Translation {
       text: parsed.translation,
       from: parsed.source_language,
@@ -208,10 +587,17 @@ async fn google(text: &str, target: &str) -> Result<Translation, String> {
    })
 }
 
-async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Translation, String> {
+async fn kagi(
+   token: &str,
+   best: bool,
+   text: &str,
+   source: &str,
+   target: &str,
+   need_label: bool,
+) -> Result<Translation, String> {
    let body = KagiBody {
       text:            text.to_owned(),
-      source_lang:     "auto".to_owned(),
+      source_lang:     source.to_owned(),
       target_lang:     target.to_owned(),
       skip_definition: true,
       model:           if best {
@@ -235,57 +621,65 @@ async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Trans
       200 => {},
       429 => {
          write(Level::Warn, "Kagi quota exceeded, using Google");
-         return google(text, target).await;
+         return google(text, google_code(source), google_code(target), need_label).await;
       },
       401 | 403 => return Err("Kagi rejected the session token".to_owned()),
       status => {
-         let text = String::from_utf8_lossy(&response.body).into_owned();
-         return Err(format!("Kagi answered {status}: {text}"));
+         let snippet = String::from_utf8_lossy(&response.body);
+         let snippet = snippet.trim();
+         if !snippet.is_empty() {
+            write(Level::Warn, &format!("Kagi answered {status}: {snippet}"));
+         }
+         return Err(format!("Kagi answered {status}"));
       },
    }
    let body = String::from_utf8_lossy(&response.body);
    let Some(parsed) = KagiResponse::parse(&body) else {
       return Err("Kagi answered something that is not JSON".to_owned());
    };
-   let detected = parsed.detected_language;
+   let (from, label) = match parsed.detected_language {
+      Some(lang) => (lang.iso, lang.label),
+      None => {
+         let from = if source == "auto" {
+            String::new()
+         } else {
+            source.to_owned()
+         };
+         let label = if need_label {
+            language_name(&from).await
+         } else {
+            String::new()
+         };
+         (from, label)
+      },
+   };
    Ok(Translation {
-      text:  parsed.translation,
-      from:  detected
-         .as_ref()
-         .map(|lang| lang.iso.clone())
-         .unwrap_or_default(),
-      label: detected.map(|lang| lang.label).unwrap_or_default(),
+      text: parsed.translation,
+      from,
+      label,
    })
 }
 
 async fn translate(
    text: &str,
+   source: &str,
    target: &str,
    service: Service,
    token: &str,
+   need_label: bool,
 ) -> Result<Translation, String> {
    match service {
-      Service::Google => google(text, target).await,
-      Service::Kagi => {
+      Service::Google => google(text, source, target, need_label).await,
+      Service::Kagi | Service::KagiBest => {
+         let best = matches!(service, Service::KagiBest);
          if token.trim().is_empty() {
             write(
                Level::Warn,
                "Kagi is selected without a session token, using Google",
             );
-            google(text, target).await
+            google(text, google_code(source), google_code(target), need_label).await
          } else {
-            kagi(token.trim(), false, text, target).await
-         }
-      },
-      Service::KagiBest => {
-         if token.trim().is_empty() {
-            write(
-               Level::Warn,
-               "Kagi is selected without a session token, using Google",
-            );
-            google(text, target).await
-         } else {
-            kagi(token.trim(), true, text, target).await
+            kagi(token.trim(), best, text, source, target, need_label).await
          }
       },
    }
@@ -296,7 +690,7 @@ fn url_encode(value: &str) -> String {
    for byte in value.as_bytes() {
       match *byte {
          b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-            out.push(*byte as char)
+            out.push(*byte as char);
          },
          _ => out.push_str(&format!("%{byte:02X}")),
       }
@@ -312,8 +706,8 @@ fn show_under(id: u64, text: String) {
          notes.remove(0);
       }
    });
-   DECORATOR.with_borrow(|slot| {
-      if let Some(decorator) = slot.as_ref() {
+   DECORATOR.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
          decorator.invalidate(Some(id));
       }
    });
@@ -324,40 +718,56 @@ async fn translate_message(id: u64, content: &str, quiet: bool) {
       return;
    }
    let options = Options::load();
-   let target = options.target.trim();
-   let target = if target.is_empty() { "en" } else { target };
-   let translation =
-      match translate(content.trim(), target, options.service, &options.kagi_token).await {
-         Ok(translation) => translation,
-         Err(err) => {
-            if !quiet {
-               show_under(id, format!("Translation failed: {err}"));
-            } else {
-               write(Level::Warn, &format!("translating {id}: {err}"));
-            }
-            return;
-         },
-      };
-   if base_language(&translation.from) == base_language(target)
+   let source = Language::From.get(&options);
+   let target = Language::To.get(&options);
+   let translation = match translate(
+      content.trim(),
+      &source,
+      &target,
+      options.service,
+      &options.kagi_token,
+      true,
+   )
+   .await
+   {
+      Ok(translation) => translation,
+      Err(err) => {
+         if !quiet {
+            show_under(id, format!("Translation failed: {err}"));
+         } else {
+            write(Level::Warn, &format!("translating {id}: {err}"));
+         }
+         return;
+      },
+   };
+   if base_language(&translation.from) == base_language(&target)
       || translation.text.trim() == content.trim()
    {
       if !quiet {
-         let name = language_name(&base_language(target)).await;
+         let name = language_name(&base_language(&target)).await;
          show_under(id, format!("Already in {name}"));
       }
       return;
    }
-   show_under(id, format!("{} ({})", translation.text, translation.label));
+   let shown = if translation.label.is_empty() {
+      translation.text
+   } else {
+      format!("{} ({})", translation.text, translation.label)
+   };
+   show_under(id, shown);
 }
 
 struct Translate;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [gateway, http],
-   description: "Translates messages from the message menu, or every message in selected channels, using Kagi or Google",
-   version: "0.3.1",
-   author: "amaanq",
+   grants: [gateway, http, messages],
+   description: "Translates messages from the message menu or a chat bar button, or every \
+                 message in selected channels, and your own before they are sent, using Kagi or \
+                 Google",
+   version: "0.4.0",
+   author: "amaanq, Ven, AshtonMemer, koish1",
+   min_sunbird: "2026.12.17.0700",
 )]
 impl Plugin for Translate {
    async fn init() -> Result<(), String> {
@@ -380,7 +790,69 @@ impl Plugin for Translate {
       DECORATOR.set(Some(decorator));
       HOOKS.set(Some(subscription));
       ACTION.set(Some(action));
+      let options = Options::load();
+      follow_auto_translate(options.auto_translate);
+      follow_show_button(&options);
       Ok(())
+   }
+
+   async fn ui_event(tag: u32, event: UiEvent, _place: Place) {
+      match (tag, event) {
+         (BUTTON_TAG, UiEvent::Press) => warn_if_failed(open_dialog_for(&Options::load())),
+         (FROM_TAG, UiEvent::Input(code)) => Language::From.set(&code),
+         (TO_TAG, UiEvent::Input(code)) => Language::To.set(&code),
+         (SENT_FROM_TAG, UiEvent::Input(code)) => Language::SentFrom.set(&code),
+         (SENT_TO_TAG, UiEvent::Input(code)) => Language::SentTo.set(&code),
+         (AUTO_TAG, UiEvent::Toggled(on)) => set_auto_translate(on),
+         (DIALOG_TAG, UiEvent::Dismissed) => DIALOG.set(None),
+         _ => {},
+      }
+   }
+
+   async fn send_later(_tag: u32, content: String, _place: Place) -> SendVerdict {
+      let options = Options::load();
+      if !options.auto_translate || content.trim().is_empty() {
+         return SendVerdict::Keep;
+      }
+      let source = Language::SentFrom.get(&options);
+      let target = Language::SentTo.get(&options);
+      if source != "auto" && source.eq_ignore_ascii_case(&target) {
+         return SendVerdict::Keep;
+      }
+      // A failure sends the message as typed.
+      match translate(
+         &content,
+         &source,
+         &target,
+         options.service,
+         &options.kagi_token,
+         false,
+      )
+      .await
+      {
+         Ok(translation) if translation.text != content => SendVerdict::Replace(translation.text),
+         Ok(_) => SendVerdict::Keep,
+         Err(err) => {
+            toast(&format!("Translation failed: {err}"));
+            SendVerdict::Keep
+         },
+      }
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      match key {
+         OptionsKey::ShowButton => follow_show_button(&options),
+         OptionsKey::AutoTranslate => follow_auto_translate(options.auto_translate),
+         // The languages of one service mean nothing to another, and the
+         // setting is the newer say.
+         OptionsKey::Service => {
+            for language in Language::ALL {
+               language.forget();
+            }
+         },
+         OptionsKey::Target => Language::To.forget(),
+         _ => {},
+      }
    }
 
    async fn gateway_event(_tag: u32, payload: &Payload) {

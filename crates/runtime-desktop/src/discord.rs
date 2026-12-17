@@ -1640,6 +1640,14 @@ mod missing {
    }
 }
 
+/// Whether a request can wait for a hook, which needs the pending result's
+/// layout.
+pub fn holds_requests() -> bool {
+   INSTALLED
+      .get()
+      .is_some_and(|installed| installed.poll.is_some())
+}
+
 /// Whether `method path` sends or edits a message, which Discord sends one
 /// after another.
 fn writes_message(method: &str, path: &str) -> bool {

@@ -3,6 +3,7 @@
 use std::{
    env,
    process::Command,
+   task::Waker,
    thread,
    time::{
       Duration,
@@ -26,12 +27,15 @@ use phoenix_runtime::{
    PageKind,
    PageNode,
    PageSpec,
+   Platform,
    PluginState,
    Rendered,
+   SelectEntry,
    Tweak,
    arguments::Input,
    discord::{
       self,
+      Observed,
       RequestAction,
    },
    wasm::commands,
@@ -64,6 +68,8 @@ const PICKER: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
 /// How long a picker's answer takes to get back to the plugin.
 const ANSWER: Duration = Duration::from_millis(100);
+/// How long a plugin may hold a request before the scenario gives up on it.
+const HELD: Duration = Duration::from_secs(10);
 
 /// Names the client a child process runs a scenario as.
 const AS: &str = "SUNBIRD_TEST_HOST";
@@ -1190,7 +1196,20 @@ impl App {
    }
 
    fn observed(&self, url: &str, body: Vec<u8>) -> Option<Vec<u8>> {
-      let action = discord::observe_request("POST", url, &[], &body).now_or_pass();
+      let action = match discord::observe_request("POST", url, &[], &body) {
+         Observed::Now(action) => action,
+         Observed::Later(later) => {
+            let mut waited = Duration::ZERO;
+            loop {
+               if let Some(action) = later.poll(Waker::noop()) {
+                  break action;
+               }
+               assert!(waited < HELD, "the plugin still holds the request");
+               thread::sleep(POLL);
+               waited += POLL;
+            }
+         },
+      };
       self.session.wait().expect("the plugin settles");
       match action {
          RequestAction::Pass => Some(body),
@@ -1573,6 +1592,18 @@ impl App {
       phoenix_runtime::wasm_decorate(spot, id)
    }
 
+   /// Whether the plugin has a page or a dialog open.
+   #[must_use]
+   pub fn has_page(&self) -> bool {
+      RECORDER.page().is_some()
+   }
+
+   /// Whether the plugin has a button mounted in `slot`.
+   #[must_use]
+   pub fn has_button(&self, slot: MountSlot) -> bool {
+      RECORDER.button(slot).is_some()
+   }
+
    /// The requests the plugin sent to Discord's API, in order.
    #[must_use]
    pub fn requests(&self) -> Vec<Api> {
@@ -1764,9 +1795,16 @@ impl Page<'_> {
       &self.spec.title
    }
 
+   /// A dialog's footer comes after the rest.
    fn nodes(&self) -> Vec<&PageNode> {
       let mut found = Vec::new();
-      let mut rest = vec![&self.spec.root];
+      let footer = self
+         .spec
+         .dialog
+         .as_ref()
+         .and_then(|dialog| dialog.footer.as_ref());
+      let mut rest = footer.into_iter().collect::<Vec<_>>();
+      rest.push(&self.spec.root);
       while let Some(node) = rest.pop() {
          found.push(node);
          rest.extend(node.children.iter().rev());
@@ -1802,6 +1840,106 @@ impl Page<'_> {
             }
          })
          .collect()
+   }
+
+   fn selects_with_keys(&self) -> Vec<(u32, &[SelectEntry], Option<&str>)> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| {
+            match &node.kind {
+               PageKind::Select { entries, selected } => {
+                  Some((node.key, entries.as_slice(), selected.as_deref()))
+               },
+               _ => None,
+            }
+         })
+         .collect()
+   }
+
+   /// What each dropdown has picked, top to bottom.
+   #[must_use]
+   pub fn selected(&self) -> Vec<Option<&str>> {
+      self
+         .selects_with_keys()
+         .into_iter()
+         .map(|(.., selected)| selected)
+         .collect()
+   }
+
+   /// The values dropdown `select` lists.
+   ///
+   /// # Panics
+   ///
+   /// When it has no such dropdown.
+   #[must_use]
+   pub fn values(&self, select: usize) -> Vec<&str> {
+      self.selects_with_keys()[select]
+         .1
+         .iter()
+         .map(|entry| entry.value.as_str())
+         .collect()
+   }
+
+   /// Picks `value` in dropdown `select`, counted from 0 from the top.
+   ///
+   /// # Panics
+   ///
+   /// When it has no such dropdown, or the plugin is still running ten
+   /// seconds later.
+   pub fn select(&self, select: usize, value: &str) {
+      let key = self.selects_with_keys()[select].0;
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Typed(key, value.to_owned()));
+      self.app.settle();
+   }
+
+   fn switches_with_keys(&self) -> Vec<(u32, &str, bool)> {
+      self
+         .nodes()
+         .into_iter()
+         .filter_map(|node| {
+            match &node.kind {
+               PageKind::Toggle { label, on } => Some((node.key, label.as_str(), *on)),
+               PageKind::Checkbox { label, checked } => Some((node.key, label.as_str(), *checked)),
+               _ => None,
+            }
+         })
+         .collect()
+   }
+
+   /// The labels of its toggles and checkboxes and whether each is on, top to
+   /// bottom.
+   #[must_use]
+   pub fn switches(&self) -> Vec<(&str, bool)> {
+      self
+         .switches_with_keys()
+         .into_iter()
+         .map(|(_, label, on)| (label, on))
+         .collect()
+   }
+
+   /// Turns its toggle or checkbox `switch` to `on`.
+   ///
+   /// # Panics
+   ///
+   /// When it has no such switch, or the plugin is still running ten seconds
+   /// later.
+   pub fn switch(&self, switch: usize, on: bool) {
+      let key = self.switches_with_keys()[switch].0;
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Toggled(key, on));
+      self.app.settle();
+   }
+
+   /// Closes it, as Escape does.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   pub fn dismiss(&self) {
+      // The client closes it itself, then tells the runtime.
+      RECORDER.close_page(self.id);
+      phoenix_runtime::wasm_page_event(self.id, PageEvent::Dismissed);
+      self.app.settle();
    }
 
    fn buttons_with_keys(&self) -> Vec<(u32, &str)> {
@@ -1923,6 +2061,12 @@ impl Button<'_> {
    #[must_use]
    pub const fn style(&self) -> ButtonStyle {
       self.spec.style
+   }
+
+   /// Whether it is drawn as on.
+   #[must_use]
+   pub const fn active(&self) -> bool {
+      self.spec.active
    }
 
    /// Presses the button and waits for the plugin to finish with it.

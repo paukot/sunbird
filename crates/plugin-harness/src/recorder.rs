@@ -625,6 +625,7 @@ impl Platform for Recorder {
 
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
+      self.with(|state| state.buttons.retain(|(_, _, known)| *known != id));
       self.free(&format!("button {id}"));
    }
 
@@ -750,6 +751,10 @@ impl Platform for Recorder {
 
       self.keep(format!("shortcut {id}"));
       Ok(())
+   }
+
+   fn hold_sends(&self) -> Result<(), UiRefusal> {
+      self.asked("hold_sends".to_owned(), Host::desktop_ui)
    }
 
    fn user_panels(&self) -> Result<(), UiRefusal> {

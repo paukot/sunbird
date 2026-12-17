@@ -272,6 +272,8 @@ impl Observed {
 #[derive(Default)]
 struct Slot {
    action:    Option<RequestAction>,
+   /// The body a waiting send hook put in place of the request's.
+   rewritten: Option<Vec<u8>>,
    settled:   bool,
    /// Nothing waits for the action anymore.
    abandoned: bool,
@@ -304,8 +306,13 @@ impl Verdict {
       }
    }
 
-   fn now(&self) -> Option<RequestAction> {
-      self.lock().action.take()
+   fn rewrite(&self, body: Vec<u8>) {
+      self.lock().rewritten = Some(body);
+   }
+
+   fn now(&self) -> Option<(RequestAction, Option<Vec<u8>>)> {
+      let mut slot = self.lock();
+      Some((slot.action.take()?, slot.rewritten.take()))
    }
 
    fn waiting(&self) -> bool {
@@ -391,7 +398,7 @@ impl Later {
    /// woken when they do.
    #[must_use]
    pub fn poll(&self, waker: &Waker) -> Option<RequestAction> {
-      let js = {
+      let (js, rewritten) = {
          let mut slot = self.verdict.lock();
          if !slot.settled {
             if !slot
@@ -403,15 +410,32 @@ impl Later {
             }
             return None;
          }
-         slot.action.take()?
+         (slot.action.take()?, slot.rewritten.take())
       };
-      Some(crate::after_js_hooks(
+      Some(finish_js(
          js,
+         rewritten,
          &self.wasm,
          &self.method,
          &self.path,
          &self.body,
       ))
+   }
+}
+
+fn finish_js(
+   js: RequestAction,
+   rewritten: Option<Vec<u8>>,
+   wasm: &[u64],
+   method: &str,
+   path: &str,
+   original: &[u8],
+) -> RequestAction {
+   let body = rewritten.as_deref().unwrap_or(original);
+   let action = crate::after_js_hooks(js, wasm, method, path, body);
+   match (action, rewritten) {
+      (RequestAction::Pass, Some(body)) => RequestAction::Replace(body),
+      (action, _) => action,
    }
 }
 
@@ -663,22 +687,21 @@ pub fn observe_request(
       bytes: body.len(),
    });
    let matched = matching_request_hooks(method, path);
-   if matched.is_empty() || private_edit(path, body) {
+   let message = waiting_send(method, path, body);
+   if (matched.is_empty() && message.is_none()) || private_edit(path, body) {
       return Observed::Now(RequestAction::Pass);
    }
    let (wasm, js) = matched
       .into_iter()
       .partition::<Vec<u64>, _>(|id| *id & crate::wasm::OWNED != 0);
    let verdict = Arc::new(Verdict::default());
-   if js.is_empty() {
-      verdict.settle(RequestAction::Pass);
-   } else if let Some(engine) = crate::engine() {
-      engine.intercept_request(&js, method, path, body, &verdict);
+   if let Some(message) = message {
+      message.hold(js, method, path, body, &verdict);
    } else {
-      verdict.settle(RequestAction::Pass);
+      run_js_hooks(&js, method, path, body, &verdict);
    }
-   if let Some(js) = verdict.now() {
-      return Observed::Now(crate::after_js_hooks(js, &wasm, method, path, body));
+   if let Some((js, rewritten)) = verdict.now() {
+      return Observed::Now(finish_js(js, rewritten, &wasm, method, path, body));
    }
    if !verdict.expire_later() {
       return Observed::Now(RequestAction::Drop);
@@ -690,6 +713,85 @@ pub fn observe_request(
       path: path.to_owned(),
       body: body.to_vec(),
    })
+}
+
+/// Settles `verdict` with what the JS `onRequest` hooks `js` make of a
+/// request.
+fn run_js_hooks(js: &[u64], method: &str, path: &str, body: &[u8], verdict: &Arc<Verdict>) {
+   match crate::engine() {
+      Some(engine) if !js.is_empty() => {
+         engine.intercept_request(js, method, path, body, verdict);
+      },
+      _ => verdict.settle(RequestAction::Pass),
+   }
+}
+
+/// A message being sent, which a wasm send hook may hold back.
+struct WaitingSend {
+   channel: u64,
+   payload: serde_json::Map<String, serde_json::Value>,
+   content: String,
+}
+
+fn waiting_send(method: &str, path: &str, body: &[u8]) -> Option<WaitingSend> {
+   if !method.eq_ignore_ascii_case("POST") || !crate::wasm::imports::holds_sends() {
+      return None;
+   }
+   let channel = path
+      .split(['?', '#'])
+      .next()?
+      .strip_prefix("/channels/")?
+      .strip_suffix("/messages")?
+      .parse()
+      .ok()?;
+   let payload = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body).ok()?;
+   let content = payload.get("content")?.as_str()?.to_owned();
+   (!content.is_empty()).then_some(WaitingSend {
+      channel,
+      payload,
+      content,
+   })
+}
+
+impl WaitingSend {
+   /// Runs the send hooks, then the JS hooks on the message they leave.
+   fn hold(self, js: Vec<u64>, method: &str, path: &str, body: &[u8], verdict: &Arc<Verdict>) {
+      let Self {
+         channel,
+         mut payload,
+         content,
+      } = self;
+      let (method, path, body) = (method.to_owned(), path.to_owned(), body.to_vec());
+      let verdict = Arc::clone(verdict);
+      crate::wasm::imports::rewrite_later(
+         content,
+         Some(channel),
+         Box::new(move |outcome| {
+            let body = match outcome {
+               crate::wasm::imports::LateSend::Drop => {
+                  verdict.settle(RequestAction::Drop);
+                  return;
+               },
+               crate::wasm::imports::LateSend::Keep => body,
+               crate::wasm::imports::LateSend::Replace(text) => {
+                  payload.insert("content".to_owned(), text.into());
+                  serde_json::to_vec(&payload).map_or(body, |rewritten| {
+                     verdict.rewrite(rewritten.clone());
+                     rewritten
+                  })
+               },
+            };
+            if js.is_empty() {
+               verdict.settle(RequestAction::Pass);
+            } else {
+               // Off the wasm executor and its session locks before touching QuickJS.
+               crate::wasm::session::detach(move || {
+                  run_js_hooks(&js, &method, &path, &body, &verdict);
+               });
+            }
+         }),
+      );
+   }
 }
 
 /// The `onResponse` hooks waiting for the response to `method url`, if any.
@@ -1262,5 +1364,24 @@ mod tests {
       assert!(matching_response_hooks("GET", "/users/@me").contains(&id));
       remove_request_hook(id);
       remove_response_hook(id);
+   }
+
+   #[test]
+   fn verdict_now_keeps_rewritten_body() {
+      let verdict = Verdict::default();
+      let rewritten = br#"{"content":"hello"}"#.to_vec();
+      verdict.rewrite(rewritten.clone());
+      verdict.settle(RequestAction::Pass);
+
+      let (js, kept) = verdict.now().expect("settled");
+      let action = finish_js(
+         js,
+         kept,
+         &[],
+         "POST",
+         "/channels/1/messages",
+         br#"{"content":"hola"}"#,
+      );
+      assert!(matches!(action, RequestAction::Replace(body) if body == rewritten));
    }
 }

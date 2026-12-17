@@ -6,7 +6,11 @@
 //! store dropped after a trap or an unload leaves nothing behind.
 
 use std::{
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      VecDeque,
+   },
+   mem,
    path::{
       Path,
       PathBuf,
@@ -19,6 +23,7 @@ use std::{
       PoisonError,
       Weak,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -88,6 +93,7 @@ use crate::{
       bindings::{
          exports::sunbird::plugin::{
             gateway_send_handler::Verdict as FrameVerdict,
+            messages_async_handler::Verdict as AsyncSendVerdict,
             messages_handler::Verdict as SendVerdict,
             rewrite_handler::Verdict,
             ui_handler::Event as UiEvent,
@@ -547,6 +553,37 @@ impl settings::Host for Guest {
       crate::refresh_settings();
    }
 
+   fn set(&mut self, key: String, value: settings::Value) {
+      let Some(spec) = lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.key == key)
+         .cloned()
+      else {
+         return;
+      };
+      let chosen = match (&spec.kind, value) {
+         (settings::Kind::Switch(_), settings::Value::Switch(on)) => Chosen::Switch(on),
+         (settings::Kind::Number(_), settings::Value::Number(number)) if number.is_finite() => {
+            Chosen::Number(number)
+         },
+         (
+            settings::Kind::Text(_) | settings::Kind::Multiline(_) | settings::Kind::Secret(_),
+            settings::Value::Text(text),
+         ) => Chosen::Text(text),
+         (settings::Kind::Select(select), settings::Value::Text(text))
+            if select.options.iter().any(|choice| choice.value == text) =>
+         {
+            Chosen::Text(text)
+         },
+         _ => return,
+      };
+      lock(&self.plugin.chosen).insert(key, chosen);
+      self.plugin.redact_secrets();
+      self.sync_holds();
+      crate::refresh_settings();
+      queue_save_choices();
+   }
+
    fn get(&mut self, key: String) -> settings::Value {
       let Some(spec) = lock(&self.plugin.specs)
          .iter()
@@ -567,6 +604,29 @@ impl settings::Host for Guest {
          | Control::Shortcut { .. } => settings::Value::None,
       }
    }
+}
+
+/// Schedules [`crate::save_choices`] on the host I/O pool, coalescing bursts
+/// so rapid `settings.set` calls do not spawn a thread each.
+fn queue_save_choices() {
+   static SAVING: AtomicBool = AtomicBool::new(false);
+   static DIRTY: AtomicBool = AtomicBool::new(false);
+   DIRTY.store(true, Ordering::Release);
+   if SAVING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   detach(|| {
+      loop {
+         DIRTY.store(false, Ordering::Release);
+         crate::save_choices();
+         if !DIRTY.load(Ordering::Acquire) {
+            SAVING.store(false, Ordering::Release);
+            if !DIRTY.load(Ordering::Acquire) || SAVING.swap(true, Ordering::AcqRel) {
+               break;
+            }
+         }
+      }
+   });
 }
 
 /// A gateway registration, either side of Discord's handler.
@@ -1052,6 +1112,8 @@ struct Outgoing {
 }
 
 static SENDS: Mutex<Vec<Outgoing>> = Mutex::new(Vec::new());
+/// Hooks a message waits for, see [`rewrite_later`].
+static LATE_SENDS: Mutex<Vec<Outgoing>> = Mutex::new(Vec::new());
 
 pub struct SendHook {
    id: u64,
@@ -1060,6 +1122,7 @@ pub struct SendHook {
 impl Drop for SendHook {
    fn drop(&mut self) {
       lock(&SENDS).retain(|send| send.id != self.id);
+      lock(&LATE_SENDS).retain(|send| send.id != self.id);
    }
 }
 
@@ -1072,6 +1135,23 @@ impl messages::Host for Guest {
          tag,
       });
       Ok(self.table.push(SendHook { id })?)
+   }
+
+   fn hook_send_later(&mut self, tag: u32) -> Result<Resource<SendHook>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .hold_sends()
+         .map_err(refusal)?;
+      let id = next_id();
+      lock(&LATE_SENDS).push(Outgoing {
+         id,
+         session: self.session.clone(),
+         tag,
+      });
+      self
+         .table
+         .push(SendHook { id })
+         .map_err(|_| ui::UiError::Failed)
    }
 
    fn hook_emoji_picks(&mut self, tag: u32) -> wasmtime::Result<Resource<PickHook>> {
@@ -1094,6 +1174,178 @@ impl messages::HostSendHook for Guest {
 #[must_use]
 pub fn intercepts_sends() -> bool {
    !lock(&SENDS).is_empty()
+}
+
+/// What the waiting send hooks decided for a message.
+pub enum LateSend {
+   Keep,
+   Drop,
+   Replace(String),
+}
+
+type Sent = Box<dyn FnOnce(LateSend) + Send>;
+
+/// Calls `done` with `outcome` on drop unless disarmed, so a detached step
+/// whose thread could not start still settles the send without recursing.
+struct Finalize {
+   done:    Option<Sent>,
+   outcome: LateSend,
+}
+
+impl Finalize {
+   fn disarm(&mut self) -> Option<Sent> {
+      self.done.take()
+   }
+}
+
+impl Drop for Finalize {
+   fn drop(&mut self) {
+      if let Some(done) = self.done.take() {
+         let outcome = mem::replace(&mut self.outcome, LateSend::Keep);
+         done(outcome);
+      }
+   }
+}
+
+/// Calls `done` once with what the waiting send hooks make of a message. A
+/// hook that traps, unloads, or overflows its queue is skipped and the hooks
+/// after it still run.
+struct Rewrite {
+   hooks:    VecDeque<(Weak<Session>, u32)>,
+   channel:  Option<u64>,
+   original: String,
+   current:  String,
+   done:     Option<Sent>,
+}
+
+impl Rewrite {
+   fn step(mut self) {
+      while let Some((session, tag)) = self.hooks.pop_front() {
+         let Some(session) = session.upgrade() else {
+            continue;
+         };
+         let place = Place {
+            channel: self.channel,
+            guild:   None,
+         };
+         let shared = Arc::clone(&session.shared);
+         session.run(Box::new(move |accessor, exports| {
+            Box::pin(async move {
+               let mut rewrite = self;
+               let answer = match exports.send_later.as_ref() {
+                  Some(handler) => {
+                     handler
+                        .call_on_send_later(accessor, tag, rewrite.current.clone(), place)
+                        .await?
+                  },
+                  None => AsyncSendVerdict::Keep,
+               };
+               match answer {
+                  AsyncSendVerdict::Keep => {},
+                  AsyncSendVerdict::Drop => {
+                     rewrite.finish(LateSend::Drop);
+                     return Ok(());
+                  },
+                  AsyncSendVerdict::Replace(text) => {
+                     let (before, after) = (Links::scan(&rewrite.current), Links::scan(&text));
+                     match shared.permissions.added(&before, &after, |_| false) {
+                        Some(host) => {
+                           log::warn!("[{}] dropped a send rewrite adding {host:?}", shared.name);
+                        },
+                        None => rewrite.current = text,
+                     }
+                  },
+               }
+               rewrite.step();
+               Ok(())
+            })
+         }));
+         return;
+      }
+      let outcome = self.outcome();
+      self.finish(outcome);
+   }
+
+   fn outcome(&mut self) -> LateSend {
+      if self.current == self.original {
+         LateSend::Keep
+      } else {
+         LateSend::Replace(mem::take(&mut self.current))
+      }
+   }
+
+   fn finish(&mut self, outcome: LateSend) {
+      if let Some(done) = self.done.take() {
+         done(outcome);
+      }
+   }
+}
+
+impl Drop for Rewrite {
+   fn drop(&mut self) {
+      let Some(done) = self.done.take() else {
+         return;
+      };
+      let hooks = mem::take(&mut self.hooks);
+      let original = mem::take(&mut self.original);
+      let current = mem::take(&mut self.current);
+      let channel = self.channel;
+      if hooks.is_empty() {
+         let outcome = if current == original {
+            LateSend::Keep
+         } else {
+            LateSend::Replace(current)
+         };
+         done(outcome);
+         return;
+      }
+      // A drop can run while `Session::jobs` is locked (queue full or close),
+      // so the remaining hooks resume on the host I/O pool.
+      let fallback = if current == original {
+         LateSend::Keep
+      } else {
+         LateSend::Replace(current.clone())
+      };
+      let mut finalize = Finalize {
+         done:    Some(done),
+         outcome: fallback,
+      };
+      detach(move || {
+         if let Some(done) = finalize.disarm() {
+            Self {
+               hooks,
+               channel,
+               original,
+               current,
+               done: Some(done),
+            }
+            .step();
+         }
+      });
+   }
+}
+
+/// Whether any wasm plugin's send hook can make a message wait.
+#[must_use]
+pub fn holds_sends() -> bool {
+   !lock(&LATE_SENDS).is_empty()
+}
+
+/// Runs the waiting send hooks on `text` in turn, then `done` with the text to
+/// send in its place, if any.
+pub fn rewrite_later(text: String, channel: Option<u64>, done: Sent) {
+   let hooks = lock(&LATE_SENDS)
+      .iter()
+      .map(|send| (send.session.clone(), send.tag))
+      .collect();
+   Rewrite {
+      hooks,
+      channel,
+      original: text.clone(),
+      current: text,
+      done: Some(done),
+   }
+   .step();
 }
 
 /// `text` after every wasm send hook, or `None` when one drops the send.

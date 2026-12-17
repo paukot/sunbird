@@ -1067,6 +1067,14 @@ impl Platform for Desktop {
       shortcuts::release_wasm(id);
    }
 
+   fn hold_sends(&self) -> Result<(), UiRefusal> {
+      if discord::holds_requests() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
    fn user_panels(&self) -> Result<(), UiRefusal> {
       if user_panel::hooked() {
          Ok(())

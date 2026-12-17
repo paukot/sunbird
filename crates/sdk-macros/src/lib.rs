@@ -952,6 +952,35 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             }
          },
       },
+      Handler {
+         export:  "messages-async-handler",
+         grant:   Some(("messages", messages)),
+         methods: &["send_later"],
+         items:   quote! {
+            /// What to do with `text`, which waits for the answer.
+            async fn send_later(
+               _tag: Tag,
+               _text: String,
+               _place: #imports::types::Place,
+            ) -> #handlers::messages_async_handler::Verdict {
+               #handlers::messages_async_handler::Verdict::Keep
+            }
+         },
+         forward: quote! {
+            impl #handlers::messages_async_handler::Guest for SunbirdExports {
+               async fn on_send_later(
+                  tag: u32,
+                  text: String,
+                  place: #imports::types::Place,
+               ) -> #handlers::messages_async_handler::Verdict {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #handlers::messages_async_handler::Verdict::Keep;
+                  };
+                  <#ty as Plugin>::send_later(tag, text, place).await
+               }
+            }
+         },
+      },
    ];
    let known = ["init", "deferred"]
       .into_iter()

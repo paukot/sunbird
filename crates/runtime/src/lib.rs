@@ -992,7 +992,7 @@ pub fn press(plugin: &str, key: &str) {
    }
 }
 
-fn save_choices() {
+pub(crate) fn save_choices() {
    if let Some(engine) = engine() {
       engine.save_choices();
    }
